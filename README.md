@@ -1,10 +1,12 @@
-# Optimizing Llama Inference with Flash Attention in Triton
+# FlashAttention for Llama Inference in Triton
 
 ![FlashAttention](flashattn_banner.jpg)
 
-CSE 524 final project — Pratyush Kerhalkar, Anjali Kaushik (Machine Learning Acceleration - School of Computing and Augmented Intelligence, Arizona State University).
+A hand-written Triton attention kernel inside a Llama decoder block. It ran **about 4x faster** than a naive baseline, with **more than 10x** better memory traffic.
 
-📄 [Final report](CSE_524_Final_Report.pdf) &nbsp;•&nbsp; 🎥 [Presentation / demo video](CSE524_Project_Group_9.mp4) &nbsp;•&nbsp; 📖 [FlashAttention-2 paper (Dao et al.)](FlashAttention2.pdf)
+By Pratyush Kerhalkar and Anjali Kaushik, for CSE 524 (Machine Learning Acceleration) at Arizona State University.
+
+[Final report](CSE_524_Final_Report.pdf) · [Presentation video](CSE524_Project_Group_9.mp4) · [FlashAttention-2 paper](FlashAttention2.pdf)
 
 <video src="https://github.com/anjalikaushik20/FlashAttention-llama/raw/main/CSE524_Project_Group_9.mp4" controls width="600"></video>
 
@@ -24,7 +26,7 @@ The result (per the original paper) is ~3x faster attention than a standard PyTo
 
 ## Applying it to Llama
 
-Llama's decoder block isn't vanilla multi-head attention — it adds **Grouped Multi-Query Attention** (several query heads share one K/V projection, shrinking the KV cache) and a **KV cache** (previously computed keys/values are stored and reused instead of recomputed at every autoregressive step), plus RMSNorm and RoPE positional encoding around a SwiGLU feed-forward block. This project swaps the attention sub-block inside that Llama decoder for a hand-written flash-attention kernel, keeping RMSNorm/RoPE/KV-cache/SwiGLU untouched, and implements the swap twice:
+Llama's decoder block isn't vanilla multi-head attention — it adds **Grouped Multi-Query Attention** (several query heads share one K/V projection, shrinking the KV cache) and a **KV cache** (previously computed keys/values are stored and reused instead of recomputed at every autoregressive step), plus RMSNorm and RoPE positional encoding around a SwiGLU feed-forward block. This project swaps the attention sub-block inside that Llama decoder for a hand-written flash-attention kernel, keeping RMSNorm/RoPE/KV-cache/SwiGLU untouched, as a Triton kernel:
 
 - **Triton** (`Codebase/llama2_triton_flash.py`) — a `@triton.jit` kernel (`flash_attention_kernel`) that, per attention head, streams over cached K/V one token at a time, maintaining the running max/normalizer and rescaling the weighted-value accumulator on the fly — the online-softmax algorithm above, applied at the block level.
 
