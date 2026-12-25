@@ -2,7 +2,7 @@
 
 ![FlashAttention](flashattn_banner.jpg)
 
-A hand-written Triton attention kernel inside a Llama decoder block. It ran **about 4x faster** than a naive baseline, with **more than 10x** better memory traffic.
+A hand-written Triton attention kernel inside a Llama decoder block. In our benchmarks it ran **about 300 to 2,900 times faster** than a simple baseline that loops over tokens one at a time.
 
 By Pratyush Kerhalkar and Anjali Kaushik, for CSE 524 (Machine Learning Acceleration) at Arizona State University.
 
@@ -34,7 +34,7 @@ This is benchmarked against a naive baseline attention implementation that mater
 
 ## Results
 
-The Triton flash-attention implementation measured **~4x faster inference** than the naive baseline, and **>10x improvements** on memory traffic, bandwidth utilization, and arithmetic intensity (see the [final report](CSE_524_Final_Report.pdf) for the full methodology and numbers). The benchmark harness (`Codebase/benchmark.py`) reproduces these measurements across sequence lengths and head dimensions, and `Codebase/benchmark_results/` contains the generated plots:
+The Triton flash-attention implementation ran **about 300 to 2,900 times faster** than the naive baseline, which loops over tokens one at a time, and the gap grew with sequence length. Bandwidth use improved by about 5 to 60 times (numbers in `Codebase/benchmark_results/benchmark_results.csv`, methodology in the [final report](CSE_524_Final_Report.pdf)). The benchmark harness (`Codebase/benchmark.py`) reproduces these measurements across sequence lengths and head dimensions, and `Codebase/benchmark_results/` contains the generated plots:
 
 - `time_ms_comparison.png`, `memory_mb_comparison.png`, `bandwidth_gbps_comparison.png` — flash vs. standard attention, per metric
 - `arithmetic_intensity_comparison.png`, `improvement_factors.png` — how much more work flash attention does per byte moved
