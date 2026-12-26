@@ -8,73 +8,81 @@ By Pratyush Kerhalkar and Anjali Kaushik, for CSE 524 (Machine Learning Accelera
 
 [Final report](CSE_524_Final_Report.pdf) · [Presentation video](CSE524_Project_Group_9.mp4) · [FlashAttention-2 paper](FlashAttention2.pdf)
 
-<video src="https://github.com/anjalikaushik20/FlashAttention-llama/raw/main/CSE524_Project_Group_9.mp4" controls width="600"></video>
+## Background
 
-## The problem: attention is memory-bound, not compute-bound
+Attention is often limited by memory traffic rather than arithmetic. A naive implementation computes `S = QKᵀ`, writes the full score matrix to GPU memory (HBM), reads it back for the softmax, writes it again, and reads it once more to multiply by `V`.
 
-A GPU's compute throughput has grown much faster than its memory bandwidth, and the gap between them is stark at every level of the memory hierarchy: on-chip SRAM runs at ~19 TB/s, off-chip HBM at ~1.5 TB/s, and host DRAM at ~12.8 GB/s. A naive attention implementation ignores this hierarchy — it computes `S = QKᵀ`, writes the full `N×N` score matrix back out to HBM, reloads it to apply softmax, writes the result back out again, and reloads it once more for the `softmax(S)·V` matmul. For every attention layer, Q/K/V and intermediate tensors are shipped back and forth between HBM and on-chip memory far more times than the arithmetic actually requires — so the GPU sits idle waiting on memory rather than computing.
-
-## What FlashAttention does about it
-
-[FlashAttention](https://arxiv.org/abs/2205.14135) restructures the computation to be **IO-aware**: it tiles Q, K, and V into blocks small enough to fit in fast on-chip SRAM, and fuses the entire matmul → softmax → matmul pipeline into a single kernel so intermediate results never round-trip through HBM. The catch is that softmax is a reduction over the *whole* row — you can't normalize a block until you've seen every block. FlashAttention solves this with the **online (streaming) softmax** algorithm: it keeps a running max `m` and a running normalizer `l` per query row, and rescales the accumulated output every time a new block shifts the running max, so the final result is mathematically identical to standard softmax attention despite only ever looking at one tile at a time.
+[FlashAttention](https://arxiv.org/abs/2205.14135) fuses these steps into one kernel and keeps intermediate results in fast on-chip memory. The difficulty is that softmax normalizes over a whole row. FlashAttention handles this with an online softmax: it keeps a running maximum `m` and a running normalizer `l` for each query, and rescales the accumulated output whenever the maximum changes. The result is mathematically identical to standard softmax attention.
 
 ```
 softmax(z)_i = exp(z_i − m) / Σ_j exp(z_j − m),   m = max_j z_j
 ```
 
-The result (per the original paper) is ~3x faster attention than a standard PyTorch/HuggingFace implementation, entirely from cutting memory traffic — no approximation, no lost accuracy.
+## What we built
 
-## Applying it to Llama
+`flash_attention_kernel` in [`Codebase/llama2_triton_flash.py`](Codebase/llama2_triton_flash.py) replaces the attention step of a Llama decoder. Each kernel instance handles one attention head. It streams over the cached keys and values one token at a time, computes the score, updates the running maximum and normalizer, and accumulates the weighted values without storing a score matrix.
 
-Llama's decoder block isn't vanilla multi-head attention — it adds **Grouped Multi-Query Attention** (several query heads share one K/V projection, shrinking the KV cache) and a **KV cache** (previously computed keys/values are stored and reused instead of recomputed at every autoregressive step), plus RMSNorm and RoPE positional encoding around a SwiGLU feed-forward block. This project swaps the attention sub-block inside that Llama decoder for a hand-written flash-attention kernel, keeping RMSNorm/RoPE/KV-cache/SwiGLU untouched, as a Triton kernel:
-
-- **Triton** (`Codebase/llama2_triton_flash.py`) — a `@triton.jit` kernel (`flash_attention_kernel`) that, per attention head, streams over cached K/V one token at a time, maintaining the running max/normalizer and rescaling the weighted-value accumulator on the fly — the online-softmax algorithm above, applied at the block level.
-
-This is benchmarked against a naive baseline attention implementation that materializes the full attention matrix, using a 15M-parameter Llama2-architecture model (`stories15M`, dim=288, hidden_dim=768, 6 heads, 6 transformer blocks) trained on the [TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) dataset.
+Grouped-query attention, the KV cache, RMSNorm, RoPE and the SwiGLU feed-forward block keep their usual form. The model is `stories15M`, a 15M-parameter Llama 2 style network (dimension 288, hidden dimension 768, 6 heads, 6 blocks) trained on [TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories).
 
 ## Results
 
-The Triton flash-attention implementation ran **about 300 to 2,900 times faster** than the naive baseline, which loops over tokens one at a time, and the gap grew with sequence length. Bandwidth use improved by about 5 to 60 times (numbers in `Codebase/benchmark_results/benchmark_results.csv`, methodology in the [final report](CSE_524_Final_Report.pdf)). The benchmark harness (`Codebase/benchmark.py`) reproduces these measurements across sequence lengths and head dimensions, and `Codebase/benchmark_results/` contains the generated plots:
+Attention step alone, one query token with 32 heads and 8 key/value heads, averaged over 3 trials:
 
-- `time_ms_comparison.png`, `memory_mb_comparison.png`, `bandwidth_gbps_comparison.png` — flash vs. standard attention, per metric
-- `arithmetic_intensity_comparison.png`, `improvement_factors.png` — how much more work flash attention does per byte moved
-- `roofline_model.png` — where each implementation sits relative to the GPU's compute/bandwidth ceiling
+| Cached tokens | Head dim | Loop baseline (ms) | Triton kernel (ms) | Speedup |
+|---:|---:|---:|---:|---:|
+| 32 | 64 | 100.5 | 0.33 | 309x |
+| 512 | 64 | 1,619.6 | 0.76 | 2,131x |
+| 2,048 | 64 | 6,595.0 | 2.28 | 2,894x |
+| 32 | 128 | 101.2 | 0.28 | 365x |
+| 512 | 128 | 1,624.0 | 0.90 | 1,805x |
+| 2,048 | 128 | 6,613.5 | 2.81 | 2,352x |
+
+All 14 configurations are in [`benchmark_results.csv`](Codebase/benchmark_results/benchmark_results.csv).
+
+![Execution time against sequence length](Codebase/benchmark_results/time_ms_comparison.png)
+
+For whole-model text generation the gain is smaller: the [report](CSE_524_Final_Report.pdf) measured 26.74 tokens per second with the FlashAttention kernel and 7.12 with the Triton baseline, about 4 times faster.
+
+### How to read these numbers
+
+- The baseline is a Python loop that starts separate GPU operations for every head and token, so most of the speedup comes from replacing that loop with one kernel. It is not a comparison with an optimized attention library.
+- Peak memory is nearly the same for both versions (3 to 6% lower with the kernel).
+- Bandwidth and arithmetic intensity are estimates from formulas in `benchmark.py`, not hardware counters. The CSV's `bandwidth_improvement` column divides by a floor of 0.1 GB/s, so it is not the ratio of the two bandwidth columns.
+- The CUDA FlashAttention version is unoptimized. In the report it was slower than the CUDA baseline (142 against 1,846 tokens per second).
+- The sample text that the report shows for both Triton versions is repetitive rather than coherent. Improving output quality was left as future work.
 
 ## Repository layout
 
-- `Codebase/` — implementation and benchmarks.
-  - `llama2_triton.py` — baseline Triton attention implementation.
-  - `llama2_triton_flash.py` — Triton Flash Attention implementation.
-  - `flash_attention.cu`, `llama3.cu` — CUDA baseline/Flash Attention implementation.
-  - `benchmark.py` — benchmark harness comparing `llama2_triton_flash.py`'s flash attention against a naive baseline; results and plots in `benchmark_results/`.
-  - `Makefile` — builds the CUDA baseline (`make && ./runcuda`).
-  - `stories15M.bin`, `tokenizer.bin` — Llama2 (stories15M) model and tokenizer weights used for benchmarking.
-  - `README.md` — run commands.
-- `CSE_524_Final_Report.pdf` — final project report.
-- `CSE524_Project_Group_9.mp4` — project presentation/demo recording.
-- `FlashAttention2.pdf` — reference paper (Dao et al., FlashAttention-2).
-- `flashattn_banner.jpg` — banner image used in the report/presentation.
+| Path | Contents |
+|---|---|
+| `Codebase/llama2_triton_flash.py` | Llama inference with the Triton FlashAttention kernel |
+| `Codebase/llama2_triton.py` | Llama inference with the Triton baseline attention |
+| `Codebase/llama3.cu`, `Codebase/flash_attention.cu` | CUDA baseline and CUDA FlashAttention versions |
+| `Codebase/benchmark.py` | Benchmark of the kernel against the loop baseline |
+| `Codebase/benchmark_results/` | CSV and plots |
+| `Codebase/Makefile` | Builds the CUDA baseline |
+| `Codebase/stories15M.bin`, `Codebase/tokenizer.bin` | Model and tokenizer weights |
+| `CSE_524_Final_Report.pdf`, `CSE524_Project_Group_9.mp4` | Course report and presentation |
+| `FlashAttention2.pdf` | Reference paper by Tri Dao |
 
-Triton is used as a regular pip dependency (`pip install triton`), not vendored in this repo.
+## Running the code
 
-## Running the benchmarks
+You need an NVIDIA GPU, and the CUDA toolkit for the CUDA version.
 
 ```bash
-module load cuda-12.6.1-gcc-12.1.0   # or an equivalent local CUDA toolchain
+pip install torch triton numpy pandas matplotlib seaborn tqdm
 cd Codebase
 
-# Triton baseline
-python llama2_triton.py stories15M.bin
-
-# Triton Flash Attention
-python llama2_triton_flash.py stories15M.bin
-
-# CUDA baseline
-make
-./runcuda
-
-# Benchmark harness (flash vs. naive attention, plots + CSV in benchmark_results/)
-python benchmark.py --save-csv
+python llama2_triton.py stories15M.bin          # Triton baseline
+python llama2_triton_flash.py stories15M.bin    # Triton FlashAttention
+make && ./runcuda                               # CUDA baseline
+python benchmark.py --save-csv                  # overwrites benchmark_results/
 ```
 
-Tested on ASU's Sol cluster (Nvidia A100) and locally on an RTX 4060 (Ada Lovelace).
+Add `-i "Once upon a time"` to set the prompt and `-n 100` to set the number of steps in the Triton scripts. On ASU's Sol cluster, load CUDA first with `module load cuda-12.6.1-gcc-12.1.0`.
+
+Tested on Sol (NVIDIA A100) and on an RTX 4060.
+
+## Credits
+
+The CUDA code is based on [llama3.cuda](https://github.com/likejazz/llama3.cuda). FlashAttention is by [Dao et al., 2022](https://arxiv.org/abs/2205.14135), and FlashAttention-2 by [Dao, 2023](https://arxiv.org/abs/2307.08691).
